@@ -11,7 +11,7 @@ import { pickCharacters, seatsToFill, targetBalance } from './strategy';
 
 const GAS_RESERVE = parseEther('0.002');
 const FILL_INTERVAL_MS = 5_000;
-const REBALANCE_INTERVAL_MS = 60_000;
+const REBALANCE_INTERVAL_MS = 5 * 60_000;
 
 interface HouseWallet {
   index: number;

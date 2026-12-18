@@ -67,7 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     indexer: {
       enabled: env.INDEXER_ENABLED !== 'false',
-      pollIntervalMs: integer(env, 'INDEXER_POLL_INTERVAL_MS', 4000),
+      pollIntervalMs: integer(env, 'INDEXER_POLL_INTERVAL_MS', 15000),
       batchSize: integer(env, 'INDEXER_BATCH_SIZE', 5000),
       confirmations: integer(env, 'INDEXER_CONFIRMATIONS', 1),
     },

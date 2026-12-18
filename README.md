@@ -32,7 +32,7 @@ Socket.IO namespace `/live`:
 
 ## House wallets
 
-The house uses wallets derived from one mnemonic (`m/44'/60'/0'/0/n`). Wallet 0 is the treasury: fund it and it tops up the others every minute, sending each one enough for the rooms it can sit in plus gas, and sweeping back anything well above that. Wallet `n` only ever sits in rooms with more than `n + 1` seats, because a human always holds the first seat.
+The house uses wallets derived from one mnemonic (`m/44'/60'/0'/0/n`). Wallet 0 is the treasury: fund it and it tops up the others every few minutes, sending each one enough for the rooms it can sit in plus gas, and sweeping back anything well above that. Wallet `n` only ever sits in rooms with more than `n + 1` seats, because a human always holds the first seat.
 
 The treasury address is printed on startup. Around 0.2 Sepolia ETH covers all room sizes.
 
