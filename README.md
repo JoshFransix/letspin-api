@@ -1,531 +1,59 @@
-# Spin The Wheel - Backend
+# letspin-api
 
-Web3 backend for the Spin The Wheel multiplayer gambling game built with NestJS, PostgreSQL, WebSockets, and Ethers.js.
+Backend for Let'spin, a multiplayer wheel game on Sepolia. Players pick a room size, place a bet and pick a character; once the room fills, Chainlink VRF picks the winner and the contract pays out 90% of the pot.
 
-## Architecture
+The contract is the source of truth. This service exists so the frontend doesn't have to scan the chain itself:
 
-### Core Principles
-- **Read-Only**: Backend never mutates game logic or outcomes
-- **Blockchain as Source of Truth**: All authoritative state comes from the smart contract
-- **Event-Driven**: Indexes on-chain events and provides real-time updates
+- **Indexer** reads contract events in block batches and stores rooms, players and per-wallet stats in Postgres. Each batch and its cursor commit in one transaction, and every handler is idempotent, so a crash mid-batch just replays it.
+- **Live updates** over Socket.IO. Clients watch the lobby or a single room and get a fresh room snapshot whenever the indexer touches it.
+- **House players** keep rooms moving when traffic is thin. If a human has been waiting in a room for `HOUSE_FILL_AFTER_SECONDS`, house wallets take the remaining seats. They never open a room on their own, they re-check the live room state before betting, and they're excluded from the leaderboard.
 
-### Tech Stack
-- **Framework**: NestJS (Node.js/TypeScript)
-- **Database**: PostgreSQL with TypeORM
-- **Real-time**: Socket.IO WebSockets
-- **Blockchain**: Ethers.js v6
-- **Caching**: In-memory cache (expandable to Redis)
-- **Contract**: Chainlink VRF v2.5 on Sepolia
+Contract: [`0x80b75957a030Ff3DCA54Cb2E974508dcBF166469`](https://sepolia.etherscan.io/address/0x80b75957a030Ff3DCA54Cb2E974508dcBF166469)
 
-## Project Structure
+## API
 
-```
-src/
-├── config/                      # Configuration files
-│   ├── database.config.ts
-│   ├── blockchain.config.ts
-│   ├── indexer.config.ts
-│   └── typeorm.config.ts
-├── database/
-│   ├── entities/                # TypeORM entities
-│   │   ├── user.entity.ts       # User profiles & stats
-│   │   ├── room.entity.ts       # Game rooms
-│   │   ├── player.entity.ts     # Players in rooms
-│   │   ├── bet.entity.ts        # Bet records
-│   │   ├── transaction.entity.ts
-│   │   └── indexer-state.entity.ts
-│   └── migrations/              # Database migrations
-├── modules/
-│   ├── blockchain/              # Contract interaction & indexing
-│   │   ├── services/
-│   │   │   ├── contract.service.ts    # Contract read operations
-│   │   │   └── indexer.service.ts     # Event indexing
-│   │   └── blockchain.module.ts
-│   ├── game/                    # Game API
-│   │   ├── controllers/
-│   │   │   ├── room.controller.ts
-│   │   │   ├── user.controller.ts
-│   │   │   └── leaderboard.controller.ts
-│   │   ├── services/
-│   │   │   ├── room.service.ts
-│   │   │   ├── user.service.ts
-│   │   │   └── leaderboard.service.ts
-│   │   └── game.module.ts
-│   └── events/                  # WebSocket gateway
-│       ├── event.gateway.ts
-│       └── events.module.ts
-├── common/
-│   └── constants/
-│       └── contract-abi.ts      # Smart contract ABI
-├── app.module.ts
-├── main.ts
-└── health.controller.ts
+All routes are under `/api/v1`.
 
-```
+| Route | |
+| --- | --- |
+| `GET /lobby` | One slot per room size with its open room, plus rooms currently spinning |
+| `GET /rooms/recent?limit=20` | Settled rooms, newest first |
+| `GET /rooms/:id` | A single room with its players and VRF request |
+| `GET /players/:address` | Stats and recent games for a wallet |
+| `GET /leaderboard?limit=20` | Top wallets by winnings |
+| `GET /health` | Database status and indexer lag |
+| `GET /house` | House wallet balances |
 
-## Database Schema
+Socket.IO namespace `/live`:
 
-### Users Table
-```sql
-- id (UUID)
-- walletAddress (VARCHAR(42), UNIQUE, INDEXED)
-- nickname (VARCHAR(100))
-- totalGamesPlayed (INT)
-- totalGamesWon (INT)
-- totalWagered (DECIMAL)
-- totalWinnings (DECIMAL)
-- winRate (DECIMAL)
-- lastActivityAt (TIMESTAMP)
-- createdAt, updatedAt
-```
+- emit `lobby:watch` to receive every room update
+- emit `room:watch` / `room:unwatch` with a room id for a single room
+- listen for `room`, which carries the same shape as `GET /rooms/:id`
 
-### Rooms Table
-```sql
-- id (UUID)
-- chainRoomId (BIGINT, UNIQUE, INDEXED) -- from smart contract
-- roomSize (INT)
-- betAmount (DECIMAL)
-- status (ENUM: TO_FULLFILL, RUNNING, DONE)
-- currentPlayers (INT)
-- totalPot (DECIMAL)
-- winnerAddress (VARCHAR(42))
-- payout (DECIMAL)
-- feeAmount (DECIMAL)
-- vrfRequestId (VARCHAR(66))
-- chainCreatedAt, gameStartedAt, completedAt (TIMESTAMP)
-- indexedAt, updatedAt
-```
+## House wallets
 
-### Players Table
-```sql
-- id (UUID)
-- roomId (UUID, FK)
-- userAddress (VARCHAR(42), FK)
-- characterId (INT)
-- nickname (VARCHAR(100))
-- position (INT) -- position in room
-- isWinner (BOOLEAN)
-- joinedAt (TIMESTAMP)
-```
+The house uses wallets derived from one mnemonic (`m/44'/60'/0'/0/n`). Wallet 0 is the treasury: fund it and it tops up the others every minute, sending each one enough for the rooms it can sit in plus gas, and sweeping back anything well above that. Wallet `n` only ever sits in rooms with more than `n + 1` seats, because a human always holds the first seat.
 
-### Bets Table
-```sql
-- id (UUID)
-- roomId (UUID, FK)
-- userAddress (VARCHAR(42), FK)
-- amount (DECIMAL)
-- characterId (INT)
-- transactionHash (VARCHAR(66), INDEXED)
-- blockNumber (BIGINT)
-- timestamp (TIMESTAMP)
-```
+The treasury address is printed on startup. Around 0.2 Sepolia ETH covers all room sizes.
 
-### Transactions Table
-```sql
-- id (UUID)
-- transactionHash (VARCHAR(66), UNIQUE, INDEXED)
-- type (ENUM: BET, PAYOUT, FEE_COLLECTION)
-- roomId (UUID, FK, NULLABLE)
-- fromAddress (VARCHAR(42))
-- toAddress (VARCHAR(42))
-- amount (DECIMAL)
-- blockNumber (BIGINT, INDEXED)
-- timestamp (TIMESTAMP, INDEXED)
-- status (VARCHAR)
-```
+## Running locally
 
-### Indexer State Table
-```sql
-- id (INT)
-- key (VARCHAR(50), UNIQUE) -- e.g., 'last_indexed_block'
-- value (TEXT)
-- metadata (TEXT) -- JSON
-- createdAt, updatedAt
-```
+Needs Node 20.12+ and Postgres.
 
-## REST API
-
-### Base URL: `/api/v1`
-
-#### Rooms
-
-**GET** `/rooms`
-- Query params: `status`, `limit`, `offset`
-- Returns: Active rooms list with pagination
-- Response:
-```json
-{
-  "data": [
-    {
-      "roomId": "1",
-      "roomSize": 5,
-      "betAmount": "5000000000000000",
-      "betAmountEth": "0.005",
-      "status": "WAITING_FOR_PLAYERS",
-      "currentPlayers": 3,
-      "totalPot": "15000000000000000",
-      "totalPotEth": "0.015",
-      "createdAt": "2025-01-01T00:00:00.000Z"
-    }
-  ],
-  "pagination": {
-    "total": 50,
-    "limit": 50,
-    "offset": 0
-  }
-}
-```
-
-**GET** `/rooms/:roomId`
-- Returns: Detailed room information with players
-
-**GET** `/rooms/:roomId/players`
-- Returns: List of players in the room
-
-**GET** `/rooms/history/completed`
-- Query params: `limit`, `offset`
-- Returns: Completed games history
-
-#### Users
-
-**GET** `/users/:address`
-- Returns: User profile and statistics
-
-**GET** `/users/:address/stats`
-- Returns: Detailed user statistics (win rate, ROI, etc.)
-
-**GET** `/users/:address/history`
-- Query params: `limit`, `offset`
-- Returns: User's game history
-
-#### Leaderboards
-
-**GET** `/leaderboard/top-winners`
-- Query params: `limit` (default: 100)
-- Returns: Top players by wins
-
-**GET** `/leaderboard/top-earners`
-- Query params: `limit`
-- Returns: Top players by earnings
-
-**GET** `/leaderboard/highest-wagered`
-- Query params: `limit`
-- Returns: Top players by total wagered
-
-**GET** `/leaderboard/recent-winners`
-- Query params: `limit` (default: 20)
-- Returns: Most recent game winners
-
-#### Health
-
-**GET** `/health`
-- Returns: Server and blockchain connection status
-
-## WebSocket Events
-
-### Namespace: `/events`
-
-#### Client → Server (Subscribe)
-
-**`subscribe:room`**
-```json
-{ "roomId": "1" }
-```
-
-**`unsubscribe:room`**
-```json
-{ "roomId": "1" }
-```
-
-**`subscribe:lobby`**
-```json
-{}
-```
-
-**`unsubscribe:lobby`**
-```json
-{}
-```
-
-#### Server → Client (Broadcasts)
-
-**`room:created`**
-```json
-{
-  "roomId": "1",
-  "roomSize": 5,
-  "betAmount": "5000000000000000",
-  "currentPlayers": 0,
-  "status": "WAITING_FOR_PLAYERS",
-  "createdAt": "2025-01-01T00:00:00.000Z"
-}
-```
-
-**`room:player-joined`**
-```json
-{
-  "roomId": "1",
-  "player": {
-    "address": "0x...",
-    "characterId": 3,
-    "nickname": "Player1",
-    "position": 0,
-    "joinedAt": "2025-01-01T00:00:00.000Z"
-  }
-}
-```
-
-**`game:started`**
-```json
-{
-  "roomId": "1",
-  "status": "IN_PROGRESS",
-  "timestamp": "2025-01-01T00:00:00.000Z"
-}
-```
-
-**`game:completed`**
-```json
-{
-  "roomId": "1",
-  "winner": "0x...",
-  "payout": "22500000000000000",
-  "status": "COMPLETED",
-  "timestamp": "2025-01-01T00:00:00.000Z"
-}
-```
-
-**`room:updated`**
-```json
-{
-  "roomId": "1"
-}
-```
-
-## Environment Variables
-
-### Local Development (`.env`)
-```env
-NODE_ENV=development
-PORT=3000
-HOST=0.0.0.0
-
-# Database
-DB_HOST=localhost
-DB_PORT=5432
-DB_USERNAME=spinwheel
-DB_PASSWORD=your_password
-DB_DATABASE=spinwheel_db
-DB_SYNCHRONIZE=false
-DB_LOGGING=true
-
-# Blockchain - Sepolia Testnet
-CHAIN_ID=11155111
-RPC_URL=https://sepolia.infura.io/v3/YOUR_KEY
-RPC_WEBSOCKET_URL=wss://sepolia.infura.io/ws/v3/YOUR_KEY
-FALLBACK_RPC_URL=https://eth-sepolia.g.alchemy.com/v2/YOUR_KEY
-CONTRACT_ADDRESS=0x...
-CONTRACT_DEPLOYMENT_BLOCK=5000000
-
-# Indexer
-INDEXER_ENABLED=true
-INDEXER_BLOCK_BATCH_SIZE=1000
-INDEXER_POLL_INTERVAL=12000
-INDEXER_CONFIRM_BLOCKS=3
-
-# API
-API_RATE_LIMIT_TTL=60
-API_RATE_LIMIT_LIMIT=100
-API_CACHE_TTL=30
-
-# CORS
-CORS_ORIGIN=http://localhost:3000
-WS_CORS_ORIGIN=http://localhost:3000
-```
-
-### Production
-- Use environment secrets management (AWS Secrets Manager, Azure Key Vault)
-- Enable PostgreSQL SSL
-- Use managed PostgreSQL (RDS, Cloud SQL, Azure Database)
-- Set `DB_SYNCHRONIZE=false` (always use migrations)
-- Configure proper CORS origins
-- Add Redis for distributed caching
-- Enable API rate limiting per IP
-- Set up logging (Sentry, DataDog, CloudWatch)
-
-## Deployment
-
-### Prerequisites
 ```bash
-# Install dependencies
+docker compose up -d        # Postgres on localhost:5433
+cp .env.example .env        # set RPC_URL
 npm install
-
-# Set up PostgreSQL database
-createdb spinwheel_db
-
-# Copy and configure environment
-cp .env.example .env
-# Edit .env with your configuration
-```
-
-### Database Migrations
-```bash
-# Generate migration
-npm run migration:generate -- src/database/migrations/InitialSchema
-
-# Run migrations
-npm run migration:run
-
-# Revert migration (if needed)
-npm run migration:revert
-```
-
-### Run Application
-```bash
-# Development
 npm run start:dev
-
-# Production build
-npm run build
-npm run start:prod
 ```
 
-### Docker Deployment
-```dockerfile
-FROM node:20-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci --only=production
-COPY dist ./dist
-CMD ["node", "dist/main"]
-```
+Migrations run on startup.
 
-## Monitoring
-
-### Health Checks
-- **Endpoint**: `GET /health`
-- **Metrics**:
-  - Server status
-  - Database connection
-  - Blockchain node connectivity
-  - Current block number
-
-### Logging
-- All blockchain events logged with context
-- Error tracking with stack traces
-- Performance metrics for API endpoints
-
-### Recommended Tools
-- **APM**: New Relic, DataDog
-- **Errors**: Sentry
-- **Logs**: CloudWatch, Elasticsearch
-- **Metrics**: Prometheus + Grafana
-
-## Performance
-
-### Caching Strategy
-- Room list: 30s TTL
-- User stats: 60s TTL
-- Leaderboards: 5min TTL
-- Completed games: 10min TTL
-
-### Database Indexes
-- All foreign keys indexed
-- `walletAddress` on users
-- `chainRoomId` on rooms
-- `status` on rooms
-- `transactionHash` on bets and transactions
-- `blockNumber` on transactions
-
-### WebSocket Optimization
-- Automatic reconnection
-- Room-based subscriptions
-- Event batching for lobby updates
-
-## Security
-
-1. **Read-Only Operations**: Backend never sends transactions
-2. **Input Validation**: All API inputs validated with class-validator
-3. **Rate Limiting**: 100 req/min per IP
-4. **CORS**: Whitelist specific origins
-5. **SQL Injection**: TypeORM parameterized queries
-6. **Data Integrity**: Blockchain events are source of truth
-7. **Idempotency**: Events processed once (checked by transaction hash)
-
-## Indexing
-
-### Event Processing
-1. **Historical Sync**: Batches of 1000 blocks
-2. **Real-time Listening**: WebSocket subscriptions
-3. **Confirmation Blocks**: Wait 3 blocks before finalizing
-4. **Reorg Handling**: Re-process on chain reorganization
-5. **Retry Logic**: 3 attempts with exponential backoff
-
-### Events Indexed
-- `RoomCreated`
-- `PlayerJoined`
-- `GameStarted`
-- `RandomnessRequested`
-- `GameCompleted`
-- `NicknameSet`
-
-## Testing
 ```bash
-# Unit tests
 npm test
-
-# E2E tests
-npm run test:e2e
-
-# Test coverage
-npm run test:cov
+npm run typecheck
 ```
 
-## API Responses
+## Deploying
 
-### Success Response
-```json
-{
-  "data": { ... },
-  "pagination": { ... } // if applicable
-}
-```
-
-### Error Response
-```json
-{
-  "statusCode": 404,
-  "message": "Room not found",
-  "error": "Not Found"
-}
-```
-
-## Troubleshooting
-
-### Indexer Not Starting
-- Check `INDEXER_ENABLED=true`
-- Verify contract address is set
-- Ensure RPC URL is accessible
-
-### WebSocket Connection Failed
-- Check `RPC_WEBSOCKET_URL` is configured
-- Verify WebSocket CORS settings
-- Check firewall rules
-
-### Database Connection Error
-- Verify PostgreSQL is running
-- Check credentials in `.env`
-- Ensure database exists
-
-## Resources
-
-- [NestJS Documentation](https://docs.nestjs.com/)
-- [Ethers.js Documentation](https://docs.ethers.org/v6/)
-- [TypeORM Documentation](https://typeorm.io/)
-- [Socket.IO Documentation](https://socket.io/docs/v4/)
-
-## License
-
-MIT
-
-
+`docker-compose.prod.yml` runs Postgres and the API, with the API bound to `127.0.0.1:3002` for a reverse proxy in front. It reads `.env` for everything, including `DB_PASSWORD` for the database container.

@@ -1,47 +1,44 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { ScheduleModule } from '@nestjs/schedule';
-import { ThrottlerModule } from '@nestjs/throttler';
-import { CacheModule } from '@nestjs/cache-manager';
-import { dataSourceOptions } from './config/typeorm.config';
-import databaseConfig from './config/database.config';
-import blockchainConfig from './config/blockchain.config';
-import indexerConfig from './config/indexer.config';
-import { BlockchainModule } from './modules/blockchain/blockchain.module';
-import { GameModule } from './modules/game/game.module';
-import { EventsModule } from './modules/events/events.module';
-import { HealthController } from './health.controller';
+import { ChainService } from './chain/chain.service';
+import { loadConfig, type AppConfig } from './config';
+import { ENTITIES } from './database/entities';
+import { dataSourceOptions } from './database/options';
+import { GameController } from './game/game.controller';
+import { GameService } from './game/game.service';
+import { HouseService } from './house/house.service';
+import { IndexerService } from './indexer/indexer.service';
+import { LiveGateway } from './live/live.gateway';
+import { StatusController } from './status.controller';
+import { APP_CONFIG } from './tokens';
+
+@Module({
+  providers: [{ provide: APP_CONFIG, useFactory: () => loadConfig() }],
+  exports: [APP_CONFIG],
+})
+class ConfigModule {}
 
 @Module({
   imports: [
-    ConfigModule.forRoot({
-      isGlobal: true,
-      load: [databaseConfig, blockchainConfig, indexerConfig],
-      envFilePath: ['.env.local', '.env'],
+    ConfigModule,
+    TypeOrmModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [APP_CONFIG],
+      useFactory: (config: AppConfig) => dataSourceOptions(config.database),
     }),
-
-    TypeOrmModule.forRoot(dataSourceOptions),
-
-    CacheModule.register({
-      isGlobal: true,
-      ttl: parseInt(process.env.API_CACHE_TTL || '30', 10) * 1000,
-      max: 100,
-    }),
-
-    ThrottlerModule.forRoot([
-      {
-        ttl: parseInt(process.env.API_RATE_LIMIT_TTL || '60', 10) * 1000,
-        limit: parseInt(process.env.API_RATE_LIMIT_LIMIT || '100', 10),
-      },
-    ]),
-
-    ScheduleModule.forRoot(),
-
-    BlockchainModule,
-    GameModule,
-    EventsModule,
+    TypeOrmModule.forFeature(ENTITIES),
+    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
   ],
-  controllers: [HealthController],
+  controllers: [GameController, StatusController],
+  providers: [
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    ChainService,
+    HouseService,
+    GameService,
+    IndexerService,
+    LiveGateway,
+  ],
 })
 export class AppModule {}
