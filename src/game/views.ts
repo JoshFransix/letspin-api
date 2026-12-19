@@ -1,12 +1,13 @@
 import type { PlayerEntity, RoomEntity, UserEntity } from '../database/entities';
 import { RoomStatus } from '../database/entities';
 
-export type RoomPhase = 'waiting' | 'spinning' | 'settled';
+export type RoomPhase = 'waiting' | 'spinning' | 'settled' | 'refunded';
 
 const PHASES: Record<RoomStatus, RoomPhase> = {
   [RoomStatus.Waiting]: 'waiting',
   [RoomStatus.Running]: 'spinning',
   [RoomStatus.Done]: 'settled',
+  [RoomStatus.Refunded]: 'refunded',
 };
 
 export interface PlayerView {
@@ -35,6 +36,7 @@ export interface RoomView {
   completedTx: string | null;
   createdAt: Date;
   startedAt: Date | null;
+  requestedAt: Date | null;
   completedAt: Date | null;
 }
 
@@ -80,6 +82,7 @@ export function roomView(room: RoomEntity, isHouse: IsHouse): RoomView {
     completedTx: room.completedTx,
     createdAt: room.createdAt,
     startedAt: room.startedAt,
+    requestedAt: room.requestedAt,
     completedAt: room.completedAt,
   };
 }

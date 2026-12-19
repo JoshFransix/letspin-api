@@ -88,9 +88,32 @@ export class HouseService implements OnApplicationBootstrap, OnModuleDestroy {
     for (const room of waiting) {
       if (this.filling.has(room.id)) continue;
       const humans = room.players.filter((player) => !this.isHouse(player.address));
-      if (humans.length === 0) continue;
+      if (humans.length === 0) {
+        if (room.players.length > 0) void this.abandon(room.id);
+        continue;
+      }
       if (Math.min(...humans.map((player) => player.joinedAt.getTime())) > cutoff) continue;
       void this.fill(room.id);
+    }
+  }
+
+  // Every human left before the room filled, so take the house stakes back out.
+  private async abandon(roomId: string) {
+    this.filling.add(roomId);
+    try {
+      const room = await this.chain.room(roomId);
+      if (room.status !== RoomStatus.Waiting) return;
+      if (room.players.some((player) => !this.isHouse(player.address))) return;
+
+      const seated = new Set(room.players.map((player) => player.address));
+      const leaving = this.wallets.filter((wallet) => seated.has(wallet.address));
+      const sent = await Promise.all(leaving.map((wallet) => (this.chain.contract.connect(wallet.signer) as Contract).leave(roomId)));
+      this.logger.log(`Leaving abandoned room ${roomId} with ${leaving.length} house seat(s)`);
+      await Promise.all(sent.map((tx) => tx.wait()));
+    } catch (error) {
+      this.logger.error(`Could not leave room ${roomId}: ${(error as Error).message}`);
+    } finally {
+      this.filling.delete(roomId);
     }
   }
 
@@ -102,7 +125,7 @@ export class HouseService implements OnApplicationBootstrap, OnModuleDestroy {
       if (room.status !== RoomStatus.Waiting) return;
       if (!room.players.some((player) => !this.isHouse(player.address))) return;
 
-      const seats = seatsToFill(room.size, room.playerCount);
+      const seats = seatsToFill(room.size, room.players.length);
       const seated = new Set(room.players.map((player) => player.address));
       const funded = await this.fundedWallets(room.betAmount + GAS_RESERVE);
       const takers = funded.filter((wallet) => !seated.has(wallet.address)).slice(0, seats);
@@ -117,7 +140,7 @@ export class HouseService implements OnApplicationBootstrap, OnModuleDestroy {
       );
       const sent = await Promise.all(
         takers.map((wallet, i) =>
-          (this.chain.contract.connect(wallet.signer) as Contract).placeBet(room.size, characters[i], { value: room.betAmount }),
+          (this.chain.contract.connect(wallet.signer) as Contract).join(room.size, characters[i], { value: room.betAmount }),
         ),
       );
       this.logger.log(`Filling room ${roomId} with ${seats} house seat(s)`);
@@ -164,7 +187,18 @@ export class HouseService implements OnApplicationBootstrap, OnModuleDestroy {
       }
     }
 
+    await this.claimCredits();
     await this.ensureNicknames();
+  }
+
+  // Payouts a wallet could not take in the draw callback wait in the contract until claimed.
+  private async claimCredits() {
+    for (const wallet of this.wallets) {
+      const owed: bigint = await this.chain.contract.credits(wallet.address);
+      if (owed === 0n) continue;
+      await (await (this.chain.contract.connect(wallet.signer) as Contract).claim()).wait();
+      this.logger.log(`Claimed ${formatEther(owed)} ETH for ${wallet.address}`);
+    }
   }
 
   private async ensureNicknames() {
@@ -172,10 +206,10 @@ export class HouseService implements OnApplicationBootstrap, OnModuleDestroy {
       if (this.named.has(wallet.address)) continue;
       if ((this.balances.get(wallet.address) ?? 0n) < GAS_RESERVE) continue;
 
-      const current: string = await this.chain.contract.getPlayerNickname(wallet.address);
+      const current: string = await this.chain.contract.nicknameOf(wallet.address);
       if (!current) {
         const contract = this.chain.contract.connect(wallet.signer) as Contract;
-        await (await contract.setMyNickName(`House ${wallet.index + 1}`)).wait();
+        await (await contract.setNickname(`House ${wallet.index + 1}`)).wait();
       }
       this.named.add(wallet.address);
     }

@@ -4,6 +4,7 @@ export enum RoomStatus {
   Waiting = 0,
   Running = 1,
   Done = 2,
+  Refunded = 3,
 }
 
 const wei = { type: 'numeric', precision: 78, scale: 0 } as const;
@@ -50,6 +51,9 @@ export class RoomEntity {
 
   @Column({ type: 'timestamptz', nullable: true })
   startedAt!: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  requestedAt!: Date | null;
 
   @Index()
   @Column({ type: 'timestamptz', nullable: true })

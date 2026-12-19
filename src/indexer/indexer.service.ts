@@ -11,11 +11,14 @@ import { APP_CONFIG } from '../tokens';
 
 const CURSOR = 'last_indexed_block';
 
-const toDate = (seconds: bigint) => new Date(Number(seconds) * 1000);
-
 export interface IndexerProgress {
   lastIndexedBlock: number | null;
   chainHead: number | null;
+}
+
+interface Context {
+  log: Log;
+  at: Date;
 }
 
 @Injectable()
@@ -58,13 +61,14 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
     const fromBlock = cursor + 1;
     const toBlock = Math.min(cursor + batchSize, head);
     const logs = await this.chain.provider.getLogs({ address: this.chain.address, fromBlock, toBlock });
+    const timestamps = await this.blockTimestamps(logs);
 
     const touched = new Set<string>();
     await this.dataSource.transaction(async (manager) => {
       for (const log of logs) {
         const event = this.chain.iface.parseLog(log);
         if (!event) continue;
-        const roomId = await this.apply(manager, event, log);
+        const roomId = await this.apply(manager, event, { log, at: timestamps.get(log.blockNumber)! });
         if (roomId) touched.add(roomId);
       }
       await manager.upsert(IndexerStateEntity, { key: CURSOR, value: String(toBlock) }, ['key']);
@@ -84,9 +88,20 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
     return state ? Number(state.value) : this.config.chain.deploymentBlock - 1;
   }
 
-  // Every handler is safe to replay: a crash between commits re-runs the same block range.
-  private async apply(manager: EntityManager, event: LogDescription, log: Log): Promise<string | undefined> {
-    const args = event.args;
+  private async blockTimestamps(logs: Log[]): Promise<Map<number, Date>> {
+    const numbers = [...new Set(logs.map((log) => log.blockNumber))];
+    const blocks = await Promise.all(numbers.map((number) => this.chain.provider.getBlock(number)));
+    return new Map(
+      blocks.map((block, i) => {
+        if (!block) throw new Error(`Block ${numbers[i]} is not available yet`);
+        return [numbers[i], new Date(block.timestamp * 1000)];
+      }),
+    );
+  }
+
+  // Each batch commits atomically with the cursor, and handlers still tolerate a replayed event.
+  private async apply(manager: EntityManager, event: LogDescription, context: Context): Promise<string | undefined> {
+    const { args } = event;
     const roomId = event.name === 'NicknameSet' ? undefined : String(args.roomId);
 
     switch (event.name) {
@@ -95,31 +110,33 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
           .createQueryBuilder()
           .insert()
           .into(RoomEntity)
-          .values({
-            id: roomId,
-            size: Number(args.roomSize),
-            betAmount: args.betAmount.toString(),
-            status: RoomStatus.Waiting,
-            createdAt: toDate(args.timestamp),
-          })
+          .values({ id: roomId, size: Number(args.size), betAmount: args.betAmount.toString(), status: RoomStatus.Waiting, createdAt: context.at })
           .orIgnore()
           .execute();
         break;
 
       case 'PlayerJoined':
-        await this.playerJoined(manager, roomId!, event, log);
+        await this.playerJoined(manager, roomId!, event, context);
         break;
 
-      case 'GameStarted':
-        await manager.update(RoomEntity, { id: roomId }, { status: RoomStatus.Running, startedAt: toDate(args.timestamp) });
+      case 'PlayerLeft':
+        await this.playerLeft(manager, roomId!, event);
         break;
 
-      case 'RandomnessRequested':
-        await manager.update(RoomEntity, { id: roomId }, { vrfRequestId: args.requestId.toString(), vrfRequestTx: log.transactionHash });
+      case 'DrawRequested':
+        await manager.query(
+          `UPDATE "rooms" SET "status" = $2, "startedAt" = COALESCE("startedAt", $3), "requestedAt" = $3, "vrfRequestId" = $4, "vrfRequestTx" = $5
+           WHERE "id" = $1 AND "status" IN ($6, $2)`,
+          [roomId, RoomStatus.Running, context.at, args.requestId.toString(), context.log.transactionHash, RoomStatus.Waiting],
+        );
         break;
 
-      case 'GameCompleted':
-        await this.gameCompleted(manager, roomId!, event, log);
+      case 'RoomSettled':
+        await this.roomSettled(manager, roomId!, event, context);
+        break;
+
+      case 'RoomRefunded':
+        await this.roomRefunded(manager, roomId!, context);
         break;
 
       case 'NicknameSet':
@@ -129,9 +146,10 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
     return roomId;
   }
 
-  private async playerJoined(manager: EntityManager, roomId: string, event: LogDescription, log: Log) {
+  private async playerJoined(manager: EntityManager, roomId: string, event: LogDescription, { log, at }: Context) {
     const { args } = event;
     const address = args.player.toLowerCase();
+    const seat = Number(args.seat);
     const room = await manager.findOneByOrFail(RoomEntity, { id: roomId });
 
     const inserted = await manager
@@ -142,17 +160,17 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
         roomId,
         address,
         character: Number(args.character),
-        nickname: args.nickname,
-        seat: Number(args.currentPlayers) - 1,
+        nickname: args.nickname || 'Anonymous',
+        seat,
         transactionHash: log.transactionHash,
-        joinedAt: toDate(args.timestamp),
+        joinedAt: at,
       })
       .orIgnore()
       .returning(['id'])
       .execute();
     if (inserted.raw.length === 0) return;
 
-    await manager.update(RoomEntity, { id: roomId }, { playerCount: Number(args.currentPlayers) });
+    await manager.update(RoomEntity, { id: roomId }, { playerCount: seat + 1 });
     await manager.query(
       `INSERT INTO "users" ("address", "nickname", "gamesPlayed", "wagered", "lastPlayedAt")
        VALUES ($1, $2, 1, $3, $4)
@@ -161,25 +179,33 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
          "wagered" = "users"."wagered" + EXCLUDED."wagered",
          "lastPlayedAt" = EXCLUDED."lastPlayedAt",
          "updatedAt" = now()`,
-      [address, args.nickname, room.betAmount, toDate(args.timestamp)],
+      [address, args.nickname || null, room.betAmount, at],
     );
   }
 
-  private async gameCompleted(manager: EntityManager, roomId: string, event: LogDescription, log: Log) {
+  // Mirrors the contract: the last seat moves into the one that was vacated.
+  private async playerLeft(manager: EntityManager, roomId: string, event: LogDescription) {
+    const address = event.args.player.toLowerCase();
+    const seat = Number(event.args.seat);
+    const room = await manager.findOneByOrFail(RoomEntity, { id: roomId });
+
+    const removed = await manager.delete(PlayerEntity, { roomId, address });
+    if (!removed.affected) return;
+
+    const last = room.playerCount - 1;
+    if (seat !== last) await manager.update(PlayerEntity, { roomId, seat: last }, { seat });
+    await manager.update(RoomEntity, { id: roomId }, { playerCount: last });
+    await this.uncount(manager, [address], room.betAmount);
+  }
+
+  private async roomSettled(manager: EntityManager, roomId: string, event: LogDescription, { log, at }: Context) {
     const { args } = event;
     const winner = args.winner.toLowerCase();
 
     const settled = await manager.update(
       RoomEntity,
       { id: roomId, status: RoomStatus.Running },
-      {
-        status: RoomStatus.Done,
-        winner,
-        payout: args.payout.toString(),
-        fee: args.feeAmount.toString(),
-        completedTx: log.transactionHash,
-        completedAt: toDate(args.timestamp),
-      },
+      { status: RoomStatus.Done, winner, payout: args.payout.toString(), fee: args.fee.toString(), completedTx: log.transactionHash, completedAt: at },
     );
     if (!settled.affected) return;
 
@@ -187,6 +213,31 @@ export class IndexerService implements OnApplicationBootstrap, OnModuleDestroy {
     await manager.query(
       `UPDATE "users" SET "gamesWon" = "gamesWon" + 1, "winnings" = "winnings" + $2, "updatedAt" = now() WHERE "address" = $1`,
       [winner, args.payout.toString()],
+    );
+  }
+
+  // A refunded room never happened as far as player stats go.
+  private async roomRefunded(manager: EntityManager, roomId: string, { log, at }: Context) {
+    const refunded = await manager.update(
+      RoomEntity,
+      { id: roomId, status: RoomStatus.Running },
+      { status: RoomStatus.Refunded, completedTx: log.transactionHash, completedAt: at },
+    );
+    if (!refunded.affected) return;
+
+    const room = await manager.findOneOrFail(RoomEntity, { where: { id: roomId }, relations: { players: true } });
+    await this.uncount(
+      manager,
+      room.players.map((player) => player.address),
+      room.betAmount,
+    );
+  }
+
+  private async uncount(manager: EntityManager, addresses: string[], betAmount: string) {
+    await manager.query(
+      `UPDATE "users" SET "gamesPlayed" = GREATEST("gamesPlayed" - 1, 0), "wagered" = GREATEST("wagered" - $2, 0), "updatedAt" = now()
+       WHERE "address" = ANY($1)`,
+      [addresses, betAmount],
     );
   }
 }
