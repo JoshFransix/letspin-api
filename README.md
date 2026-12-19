@@ -8,7 +8,7 @@ The contract is the source of truth. This service exists so the frontend doesn't
 - **Live updates** over Socket.IO. Clients watch the lobby or a single room and get a fresh room snapshot whenever the indexer touches it.
 - **House players** keep rooms moving when traffic is thin. If a human has been waiting in a room for `HOUSE_FILL_AFTER_SECONDS`, house wallets take the remaining seats. They never open a room on their own, they re-check the live room state before betting, and they're excluded from the leaderboard.
 
-Contract: [`0x80b75957a030Ff3DCA54Cb2E974508dcBF166469`](https://sepolia.etherscan.io/address/0x80b75957a030Ff3DCA54Cb2E974508dcBF166469)
+Contract: [`0x228bc9248243F120Da97083f08DB8b7A62bf16c4`](https://sepolia.etherscan.io/address/0x228bc9248243F120Da97083f08DB8b7A62bf16c4)
 
 ## API
 
