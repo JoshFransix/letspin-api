@@ -62,7 +62,7 @@ npm run typecheck
 
 Things that bit us in production and are worth knowing before you run your own copy.
 
-**Chainlink keeps requests pending below its minimum balance.** VRF only fulfils a request if the subscription could pay for it at the key hash's maximum gas price. With the Sepolia 500 gwei lane and this contract's 500k callback gas limit, that works out to roughly 60 LINK, even though a real fulfilment costs a tiny fraction of one. Below the line, requests sit pending for 24 hours and then expire, and since the contract has no retry path those rooms stay stuck in `spinning`. Keep the subscription comfortably above it; 75 LINK has been reliable.
+**Chainlink keeps requests pending below its minimum balance.** VRF only fulfils a request if the subscription could pay for it at the key hash's maximum gas price, even though a real fulfilment costs a tiny fraction of that. The first contract reserved 500k callback gas, which put the line near 60 LINK, and rooms that filled below it were stuck for good. The current contract reserves 200k, so the line is around 25 LINK, and a draw that does expire can be retried by the owner after an hour or refunded by anyone after 24 hours. Rooms in that state stay `spinning` here until one of those happens; a refund moves them to `refunded` and takes them out of every player's stats.
 
 **Free RPC tiers cap log queries.** Alchemy's free plan allows `eth_getLogs` over at most 10 blocks, so run it with `INDEXER_BATCH_SIZE=10`. That is fine for keeping up with the chain but slow for a cold start: replaying from the deployment block is millions of blocks. Either backfill once through a provider without the range cap, or, if you know nothing happened in a stretch, move the cursor forward:
 
