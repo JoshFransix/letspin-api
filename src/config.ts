@@ -48,7 +48,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const houseEnabled = env.HOUSE_ENABLED === 'true';
 
   return {
-    port: integer(env, 'PORT', 3000),
+    port: integer(env, 'PORT', 3002),
     corsOrigins: (env.CORS_ORIGINS ?? 'http://localhost:5173')
       .split(',')
       .map((origin) => origin.trim().replace(/\/$/, ''))

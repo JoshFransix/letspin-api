@@ -34,7 +34,7 @@ Socket.IO namespace `/live`:
 
 The house uses wallets derived from one mnemonic (`m/44'/60'/0'/0/n`). Wallet 0 is the treasury: fund it and it tops up the others every few minutes, sending each one enough for the rooms it can sit in plus gas, and sweeping back anything well above that. Wallet `n` only ever sits in rooms with more than `n + 1` seats, because a human always holds the first seat.
 
-The treasury address is printed on startup. Around 0.2 Sepolia ETH covers all room sizes.
+The treasury address is printed on startup. Around 0.1 Sepolia ETH covers every room size; with less, the house still fills the smaller rooms and logs a warning.
 
 ## Running locally
 
@@ -44,7 +44,7 @@ Needs Node 20.12+ and Postgres.
 docker compose up -d        # Postgres on localhost:5433
 cp .env.example .env        # set RPC_URL
 npm install
-npm run start:dev
+npm run start:dev           # http://localhost:3002
 ```
 
 Migrations run on startup.
@@ -57,3 +57,19 @@ npm run typecheck
 ## Deploying
 
 `docker-compose.prod.yml` runs Postgres and the API, with the API bound to `127.0.0.1:3002` for a reverse proxy in front. It reads `.env` for everything, including `DB_PASSWORD` for the database container.
+
+## Operating notes
+
+Things that bit us in production and are worth knowing before you run your own copy.
+
+**Chainlink keeps requests pending below its minimum balance.** VRF only fulfils a request if the subscription could pay for it at the key hash's maximum gas price. With the Sepolia 500 gwei lane and this contract's 500k callback gas limit, that works out to roughly 60 LINK, even though a real fulfilment costs a tiny fraction of one. Below the line, requests sit pending for 24 hours and then expire, and since the contract has no retry path those rooms stay stuck in `spinning`. Keep the subscription comfortably above it; 75 LINK has been reliable.
+
+**Free RPC tiers cap log queries.** Alchemy's free plan allows `eth_getLogs` over at most 10 blocks, so run it with `INDEXER_BATCH_SIZE=10`. That is fine for keeping up with the chain but slow for a cold start: replaying from the deployment block is millions of blocks. Either backfill once through a provider without the range cap, or, if you know nothing happened in a stretch, move the cursor forward:
+
+```sql
+UPDATE indexer_state SET value = '<block>' WHERE key = 'last_indexed_block';
+```
+
+**Polling is the main RPC cost.** Each tick is one `eth_blockNumber` plus a log query whenever a new block has landed. `INDEXER_POLL_INTERVAL_MS=6000` keeps rooms feeling live and stays inside Alchemy's free monthly allowance; Sepolia only produces a block every 12 seconds, so going lower buys nothing. Failed ticks back off exponentially up to five minutes, so a rate-limited provider recovers on its own instead of being hammered.
+
+**`/api/v1/health` is the thing to watch.** `indexer.lag` is the number of blocks behind the chain head. It should sit near zero; a number that keeps growing means the RPC is failing, and the logs will say why.
